@@ -1,5 +1,5 @@
 # ==========================================
-# version = 2.0.8 date = 2026/01/17
+# version = 2.1.0 date = 2026/12/06
 # ==========================================
 
 import streamlit as st
@@ -17,13 +17,17 @@ import streamlit.components.v1 as components
 # ==========================================
 # 設定・定数
 # ==========================================
-VERSION = "ver 2.0.8"
+VERSION = "ver 2.1.0"
 
 SHEET_URL = "https://docs.google.com/spreadsheets/d/1-GSNYQYulO-83vdMOn7Trqv4l6eCjo9uzaP20KQgSS4/edit" # 【要修正】URL確認
 WORKSHEET_LOG = "latest-log"
 WORKSHEET_CONFIG = "config"
 WORKSHEET_INDEX = "race_index"
 JST = ZoneInfo("Asia/Tokyo")
+
+# 機能オン・オフ切り替えフラグ（コード温存用）
+ENABLE_POINT_MODE = False  # Falseにすると「記録点モード」をサイドバー等から隠す
+ENABLE_MAIN_TEAM = False   # Falseにすると「メインチーム設定・強調」を無効化する
 
 # 軽量化: キャッシュと更新間隔を長めにとる
 CACHE_TTL_SEC = 15.0 
@@ -47,7 +51,7 @@ st.markdown("""
         font-size: 18px !important; font-weight: bold !important; border-radius: 10px; 
         width: 100%; margin-bottom: 0px !important; line-height: 1.2 !important;
     }
-    /* メインチーム用 (赤) */
+    /* メインチーム用 / 選択中メニュー用 (赤) */
     div.stButton > button[kind="primary"] { background-color: #FF4B4B; color: white; border: 1px solid #555; }
     /* その他チーム用 (黒) */
     div.stButton > button[kind="secondary"] { background-color: #262730; color: white; border: 1px solid #555; }
@@ -122,7 +126,7 @@ def load_data(conn, sheet_name):
         for col in df.columns:
             df[col] = df[col].astype(str).str.replace(r'\.0$', '', regex=True)
         
-        # --- 自動計算ロジック (v2.0.7) ---
+        # --- 自動計算ロジック ---
         df['dt'] = df['Time'].apply(parse_time_str)
         df = df.sort_values('dt')
         
@@ -145,7 +149,7 @@ def load_data(conn, sheet_name):
             # Point Lap (直前との差)
             group['PointSeconds'] = group['SplitSeconds'].diff().fillna(0)
             
-            # Section Lap (簡易ロジック: Start/Relayからの差)
+            # Section Lap (Start/Relayからの差)
             sec_laps = []
             last_relay_time = start_time
             
@@ -162,7 +166,7 @@ def load_data(conn, sheet_name):
         if calculated_rows:
             df_calc = pd.concat(calculated_rows)
             df_calc['Split'] = df_calc['SplitSeconds'].apply(fmt_time)
-            df_calc['KM-Lap'] = df_calc['PointSeconds'].apply(fmt_lap) # KM-Lapカラムを再利用
+            df_calc['KM-Lap'] = df_calc['PointSeconds'].apply(fmt_lap)
             df_calc['SEC-Lap'] = df_calc['SectionSeconds'].apply(fmt_lap)
             
             # 順位計算 (通過順)
@@ -172,7 +176,7 @@ def load_data(conn, sheet_name):
             df_calc = df_calc.sort_values(['Section', 'Location', 'SplitSeconds'])
             df_calc['PrevDiff'] = df_calc.groupby(['Section', 'Location'])['SplitSeconds'].diff()
             
-            return df_calc.sort_index() # Time順に戻す
+            return df_calc.sort_index()
             
         return df
     except Exception:
@@ -188,7 +192,7 @@ def fetch_config_from_sheet(conn, sheet_name=WORKSHEET_CONFIG):
         return config
     except: return None
 
-# --- UI描画ロジック (グラフ強調 + 完全インタラクティブ版) ---
+# --- UI描画ロジック (チーム別描画修正 + メインチーム切り替え対応) ---
 def render_analysis_dashboard(df, teams_info):
     analysis_data = []
     points_order = df[['Section', 'Location']].drop_duplicates().reset_index(drop=True)
@@ -224,9 +228,12 @@ def render_analysis_dashboard(df, teams_info):
         p_df['TrueRank'] = range(1, len(p_df) + 1)
         
         for _, row in p_df.iterrows():
-            tid = row['TeamID']
+            tid = str(row['TeamID'])
+            # 同名チーム対策でNo.付きの表示名を生成
+            team_label = f"No.{tid} {teams_info.get(tid, tid)}"
             analysis_data.append({
-                "TeamID": tid, "Team": teams_info.get(tid, tid), "PointLabel": pt_label, "PointID": pt_id,
+                "TeamID": tid, "Team": team_label, "RawTeam": teams_info.get(tid, tid),
+                "PointLabel": pt_label, "PointID": pt_id,
                 "Section": sec, "Location": loc, "Rank": row['TrueRank'],
                 "Split": row['Split'], "SplitSeconds": row['SplitSeconds'], 
                 "GapSeconds": row['SplitSeconds'] - top_time, 
@@ -238,10 +245,13 @@ def render_analysis_dashboard(df, teams_info):
         st.warning("データ不足のため表示できません")
         return
 
+    # 地点順にソートして線が前後に行ったり来たりするのを防止
+    ana_df = ana_df.sort_values(['TeamID', 'PointID'])
+
     # メインチーム情報
     config = st.session_state.get("race_config", {})
-    main_tid = config.get("MainTeamID", "1")
-    main_team_name = teams_info.get(str(main_tid), str(main_tid))
+    main_tid = str(config.get("MainTeamID", "1"))
+    main_team_label = f"No.{main_tid} {teams_info.get(main_tid, main_tid)}"
 
     tab1, tab2, tab3 = st.tabs(["📈 レース推移", "⚔️ チーム比較", "📍 地点別詳細"])
     
@@ -254,38 +264,60 @@ def render_analysis_dashboard(df, teams_info):
                        scale=alt.Scale(domain=[domain_min, domain_max]),
                        axis=alt.Axis(tickMinStep=1, labels=False))
 
-        # --- 強調表示の設定 ---
-        color_cond = alt.condition(alt.datum.Team == main_team_name, alt.value('#FF4B4B'), alt.value('#CCCCCC'))
-        size_cond = alt.condition(alt.datum.Team == main_team_name, alt.value(3), alt.value(1))
-        opacity_cond = alt.condition(alt.datum.Team == main_team_name, alt.value(1.0), alt.value(0.5))
+        # 25色パレット
+        palette = [
+            '#FF4B4B', '#1f77b4', '#ff7f0e', '#2ca02c', '#9467bd', '#8c564b', 
+            '#e377c2', '#7f7f7f', '#bcbd22', '#17becf', '#aec7e8', '#ffbb78', 
+            '#98df8a', '#ff9896', '#c5b0d5', '#c49c94', '#f7b6d2', '#c7c7c7', 
+            '#dbdb8d', '#9edae5', '#393b79', '#637939', '#8c6d31', '#843c39', '#7b4173'
+        ]
+
+        # detail='Team' を必ず指定してチームごとに線を分離する！
+        if ENABLE_MAIN_TEAM:
+            color_enc = alt.condition(alt.datum.Team == main_team_label, alt.value('#FF4B4B'), alt.value('#CCCCCC'))
+            size_enc = alt.condition(alt.datum.Team == main_team_label, alt.value(3), alt.value(1.5))
+            opacity_enc = alt.condition(alt.datum.Team == main_team_label, alt.value(1.0), alt.value(0.5))
+            caption_text = "※グラフ操作: ドラッグでスクロール、ホイール/ピンチで拡大縮小。赤色がメインチームです。"
+        else:
+            color_enc = alt.Color('Team:N', scale=alt.Scale(range=palette), title='チーム')
+            size_enc = alt.value(2.5)
+            opacity_enc = alt.value(0.9)
+            caption_text = "※グラフ操作: ドラッグでスクロール、ホイール/ピンチで拡大縮小。凡例や点にカーソルを合わせると詳細が見れます。"
 
         if graph_type == "順位変動(通過順)":
             chart = alt.Chart(ana_df).mark_line(point=True).encode(
                 x=x_axis,
                 y=alt.Y('Rank', scale=alt.Scale(domain=[1, max_rank], zero=False, nice=False), 
                         axis=alt.Axis(values=rank_ticks, format='d'), title='通過順').scale(reverse=True),
-                color=color_cond, size=size_cond, opacity=opacity_cond,
+                detail='Team:N', # これが無いとalt.condition時に全チームの線が繋がってしまう
+                color=color_enc, size=size_enc, opacity=opacity_enc,
                 tooltip=['Team', 'PointLabel', 'Rank', 'Split']
-            ).properties(height=500).interactive() # 修正: 縦横自由にズーム可能に
+            ).properties(height=500).interactive()
             
             st.altair_chart(chart, use_container_width=True)
-            st.caption("※グラフ操作: ドラッグでスクロール、ホイール/ピンチで拡大縮小。赤色がメインチームです。")
+            st.caption(caption_text)
         else:
             chart = alt.Chart(ana_df).mark_line(point=True).encode(
                 x=x_axis,
                 y=alt.Y('GapSeconds', scale=alt.Scale(reverse=True, nice=True), title='トップ差(秒)'),
-                color=color_cond, size=size_cond, opacity=opacity_cond,
+                detail='Team:N', # チームごとに線を分離
+                color=color_enc, size=size_enc, opacity=opacity_enc,
                 tooltip=['Team', 'PointLabel', 'Rank', 'GapSeconds']
-            ).properties(height=500).interactive() # 修正: 縦横自由にズーム可能に
+            ).properties(height=500).interactive()
             
             st.altair_chart(chart, use_container_width=True)
-            st.caption("※グラフ操作: ドラッグでスクロール、ホイール/ピンチで拡大縮小。赤色がメインチームです。")
+            st.caption(caption_text)
 
     with tab2:
         cols = st.columns(2)
         tl = list(teams_info.values())
-        try: main_idx = tl.index(main_team_name)
-        except: main_idx = 0
+        main_raw_name = teams_info.get(main_tid, main_tid)
+        if ENABLE_MAIN_TEAM:
+            try: main_idx = tl.index(main_raw_name)
+            except: main_idx = 0
+        else:
+            main_idx = 0
+
         if tl:
             with cols[0]: ta = st.selectbox("チームA", tl, index=main_idx, key=f"ta_{len(df)}")
             with cols[1]: tb = st.selectbox("チームB", tl, index=(main_idx + 1) % len(tl) if len(tl) > 1 else 0, key=f"tb_{len(df)}")
@@ -453,13 +485,17 @@ menu_options = [
     "📂 過去のレース", "⚙️ 管理者モード"
 ]
 
+# フラグに応じてサイドバーから「記録点モード」を非表示化
+if not ENABLE_POINT_MODE and "⏱️ 記録点モード" in menu_options:
+    menu_options.remove("⏱️ 記録点モード")
+
 if is_race_started and config is not None:
     if "🏁 レース作成" in menu_options: menu_options.remove("🏁 レース作成")
 
 def change_mode(m):
     st.session_state["app_mode"] = m
-    if m == "📣 観戦モード" and config and "MainTeamID" in config:
-             st.session_state["watch_tid"] = config["MainTeamID"]
+    if m == "📣 観戦モード" and ENABLE_MAIN_TEAM and config and "MainTeamID" in config:
+        st.session_state["watch_tid"] = config["MainTeamID"]
 
 for m in menu_options:
     disabled = False
@@ -468,13 +504,14 @@ for m in menu_options:
     st.sidebar.button(m, on_click=change_mode, args=(m,), type=k, disabled=disabled)
 
 current_mode = st.session_state["app_mode"]
+default_record_mode = "⏱️ 記録点モード" if ENABLE_POINT_MODE else "🎽 中継点モード"
 
 # ==========================================
 # 1. 🏁 レース作成
 # ==========================================
 if current_mode == "🏁 レース作成":
     st.header("🏁 レース作成")
-    if is_race_started and config is not None: st.session_state["app_mode"] = "⏱️ 記録点モード"; st.rerun()
+    if is_race_started and config is not None: st.session_state["app_mode"] = default_record_mode; st.rerun()
     if is_race_started: st.warning("レース進行中のため作成できません。"); st.stop()
     
     team_count = st.number_input("チーム数", min_value=1, max_value=25, value=3)
@@ -493,12 +530,18 @@ if current_mode == "🏁 レース作成":
                 tname = st.text_input(f"Team{i} 名前", value=f"チーム{i}", key=f"tname_{i}")
                 teams_input[tid] = tname
                 main_team_options.append(tid)
-        st.divider()
-        main_team_sel = st.selectbox("★メインチーム", main_team_options)
+        
+        if ENABLE_MAIN_TEAM:
+            st.divider()
+            main_team_sel = st.selectbox("★メインチーム", main_team_options)
+        else:
+            # 一時不要時は先頭のチームIDをデフォルトとして保存
+            main_team_sel = main_team_options[0] if main_team_options else "1"
+
         if st.form_submit_button("設定を保存してスタート", type="primary", use_container_width=True):
             initialize_race(race_name, section_count, teams_input, main_team_sel)
             st.success("セットアップ完了！")
-            st.session_state["app_mode"] = "⏱️ 記録点モード"
+            st.session_state["app_mode"] = default_record_mode
             st.rerun()
 
 # ==========================================
@@ -560,7 +603,11 @@ elif current_mode in ["⏱️ 記録点モード", "🎽 中継点モード", "�
         for tid in team_ids_ordered:
             status = team_status.get(tid)
             t_name = teams_info.get(tid, tid)
-            btn_type = "primary" if str(tid) == str(main_team_id) else "secondary"
+            # メインチーム機能有効時のみ赤色強調
+            if ENABLE_MAIN_TEAM and str(tid) == str(main_team_id):
+                btn_type = "primary"
+            else:
+                btn_type = "secondary"
 
             if status is None:
                 st.button(f"【{tid}】{t_name} (No Data)", disabled=True, key=f"btn_none_{tid}")
@@ -600,11 +647,12 @@ elif current_mode in ["⏱️ 記録点モード", "🎽 中継点モード", "�
                 if len(all_vals) > 1: ws.delete_rows(len(all_vals)); st.cache_data.clear(); st.toast("削除しました"); st.rerun()
             except Exception as e: st.error(f"Undoエラー: {e}")
 
-    # 📣 観戦モード (v2.0.7)
+    # 📣 観戦モード
     elif current_mode == "📣 観戦モード":
         st_autorefresh(interval=AUTOREFRESH_INTERVAL, key="watch_refresh")
         
-        if "watch_tid" not in st.session_state: st.session_state["watch_tid"] = main_team_id
+        default_watch_tid = main_team_id if ENABLE_MAIN_TEAM else (team_ids_ordered[0] if team_ids_ordered else "1")
+        if "watch_tid" not in st.session_state: st.session_state["watch_tid"] = default_watch_tid
         team_options = {tid: f"No.{tid} {teams_info.get(tid, '')}" for tid in team_ids_ordered}
         curr_idx = 0
         if st.session_state["watch_tid"] in team_ids_ordered: curr_idx = team_ids_ordered.index(st.session_state["watch_tid"])
@@ -688,7 +736,6 @@ elif current_mode in ["⏱️ 記録点モード", "🎽 中継点モード", "�
             st.divider()
             st.write("📝 通過履歴")
             
-            # --- 履歴テーブル (v2.0.7) ---
             history_df = t_df[['Section', 'Location', 'Rank', 'Split', 'KM-Lap', 'PrevDiff']].iloc[::-1].copy()
             def fmt_diff_val(x):
                 if pd.isna(x): return "-"
