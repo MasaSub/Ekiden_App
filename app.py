@@ -1,5 +1,5 @@
 # ==========================================
-# version = 2.1.0 date = 2026/12/06
+# version = 2.1.1 date = 2026/12/06
 # ==========================================
 
 import streamlit as st
@@ -144,21 +144,30 @@ def load_data(conn, sheet_name):
         
         for tid, group in team_groups:
             group = group.sort_values('dt')
-            group['SplitSeconds'] = (group['dt'] - start_time).dt.total_seconds()
+            
+            # そのチーム自身のStart時刻を基準にする（なければ全体の最小Start時刻）
+            team_starts = group[group['Location'] == 'Start']['dt']
+            t_start = team_starts.min() if not team_starts.empty else start_time
+            
+            group['SplitSeconds'] = (group['dt'] - t_start).dt.total_seconds()
             
             # Point Lap (直前との差)
             group['PointSeconds'] = group['SplitSeconds'].diff().fillna(0)
             
-            # Section Lap (Start/Relayからの差)
+            # Section Lap (直前のStartまたはRelayからの差)
             sec_laps = []
-            last_relay_time = start_time
+            last_relay_time = t_start
             
             for _, row in group.iterrows():
                 current_time = row['dt']
-                sec_val = (current_time - last_relay_time).total_seconds()
-                sec_laps.append(sec_val)
-                if row['Location'] == 'Relay' or row['Location'] == 'Start':
-                    last_relay_time = current_time 
+                if row['Location'] == 'Start':
+                    last_relay_time = current_time
+                    sec_laps.append(0.0)
+                else:
+                    sec_val = (current_time - last_relay_time).total_seconds()
+                    sec_laps.append(sec_val)
+                    if row['Location'] == 'Relay':
+                        last_relay_time = current_time 
             
             group['SectionSeconds'] = sec_laps
             calculated_rows.append(group)
@@ -667,10 +676,18 @@ elif current_mode in ["⏱️ 記録点モード", "🎽 中継点モード", "�
             now = datetime.now(JST)
             try: start_time = df[df['Location'] == 'Start'].iloc[0]['dt']
             except: start_time = now
+            # --- ここから修正 ---
             sec_start_time = start_time
-            if last['Section'] != "1区":
-                prev_relay = t_df[(t_df['Section'] == f"{int(last['Section'].replace('区',''))-1}区") & (t_df['Location'] == 'Relay')]
-                if not prev_relay.empty: sec_start_time = prev_relay.iloc[0]['dt']
+            if last['Location'] == 'Relay':
+                # 中継所を通過した直後は、その通過時刻が新しい区間のスタート時刻になる
+                sec_start_time = last_time
+            elif last['Section'] != "1区":
+                # 2区以降の途中（P地点など）なら、前区間のRelay通過時刻を起点にする
+                prev_sec_num = int(last['Section'].replace('区', '')) - 1
+                prev_relay = t_df[(t_df['Section'] == f"{prev_sec_num}区") & (t_df['Location'] == 'Relay')]
+                if not prev_relay.empty:
+                    sec_start_time = prev_relay.iloc[0]['dt']
+            # --- ここまで修正 ---
             
             elapsed_km, elapsed_sec, elapsed_split = (now - last_time).total_seconds(), (now - sec_start_time).total_seconds(), (now - start_time).total_seconds()
             
