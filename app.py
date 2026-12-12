@@ -1,5 +1,5 @@
 # ==========================================
-# version = 2.1.1 date = 2026/12/06
+# version = 2.1.2 date = 2026/12/13
 # ==========================================
 
 import streamlit as st
@@ -17,7 +17,7 @@ import streamlit.components.v1 as components
 # ==========================================
 # 設定・定数
 # ==========================================
-VERSION = "ver 2.1.1"
+VERSION = "ver 2.1.2"
 
 SHEET_URL = "https://docs.google.com/spreadsheets/d/1-GSNYQYulO-83vdMOn7Trqv4l6eCjo9uzaP20KQgSS4/edit" # 【要修正】URL確認
 WORKSHEET_LOG = "latest-log"
@@ -26,7 +26,7 @@ WORKSHEET_INDEX = "race_index"
 JST = ZoneInfo("Asia/Tokyo")
 
 # 機能オン・オフ切り替えフラグ（コード温存用）
-ENABLE_POINT_MODE = False  # Falseにすると「記録点モード」をサイドバー等から隠す
+ENABLE_POINT_MODE = True  # Falseにすると「記録点モード」をサイドバー等から隠す
 ENABLE_MAIN_TEAM = False   # Falseにすると「メインチーム設定・強調」を無効化する
 
 # 軽量化: キャッシュと更新間隔を長めにとる
